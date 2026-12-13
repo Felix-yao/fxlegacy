@@ -67,6 +67,87 @@ public class MainActivity extends Activity {
     private AdbClient.Session session = null;
     private String sessionIp = null;
 
+    /**
+     * Append a diagnostic line to a file under our external files dir.
+     * Android 17 seals logcat for non-root shells, so this is the only way to
+     * see what the app actually did. Pull it with:
+     *   adb pull /sdcard/Android/data/com.r1.controller/files/diag.log
+     */
+    void diag(String msg) {
+        try {
+            java.io.File dir = getExternalFilesDir(null);
+            if (dir == null) return;
+            if (!dir.exists()) dir.mkdirs();
+            java.io.File f = new java.io.File(dir, "diag.log");
+            if (f.length() > 200 * 1024) f.delete();   // keep it bounded
+            java.io.FileWriter w = new java.io.FileWriter(f, true);
+            String ts = new java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.US)
+                    .format(new java.util.Date());
+            w.write(ts + "  " + msg + "\n");
+            w.close();
+        } catch (Throwable ignored) { }
+    }
+
+    /** True when the OS lets us touch the LAN (always true before Android 17). */
+    private boolean hasLocalNet() {
+        if (android.os.Build.VERSION.SDK_INT < 37) return true;
+        try {
+            return checkSelfPermission("android.permission.ACCESS_LOCAL_NETWORK")
+                    == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    /** Dump IPv4 addresses of every active interface, to spot a wrong-interface route. */
+    private void diagNetwork() {
+        try {
+            StringBuilder sb = new StringBuilder("ifaces:");
+            java.util.Enumeration<java.net.NetworkInterface> en =
+                    java.net.NetworkInterface.getNetworkInterfaces();
+            while (en.hasMoreElements()) {
+                java.net.NetworkInterface ni = en.nextElement();
+                if (!ni.isUp() || ni.isLoopback()) continue;
+                for (java.net.InterfaceAddress ia : ni.getInterfaceAddresses()) {
+                    if (ia.getAddress() instanceof java.net.Inet4Address) {
+                        sb.append(' ').append(ni.getName()).append('=')
+                          .append(ia.getAddress().getHostAddress());
+                    }
+                }
+            }
+            diag(sb.toString());
+        } catch (Throwable t) {
+            diag("iface enum failed: " + t);
+        }
+    }
+
+    /** Android 17 gates LAN access behind a runtime permission; ask once if missing. */
+    private void ensureLocalNetworkPermission() {
+        int sdk = android.os.Build.VERSION.SDK_INT;
+        diag("boot sdk=" + sdk + " model=" + android.os.Build.MODEL);
+        if (sdk < 37) return;
+        final String perm = "android.permission.ACCESS_LOCAL_NETWORK";
+        try {
+            boolean ok = checkSelfPermission(perm)
+                    == android.content.pm.PackageManager.PERMISSION_GRANTED;
+            diag("ACCESS_LOCAL_NETWORK granted=" + ok);
+            if (!ok) requestPermissions(new String[]{perm}, 1001);
+        } catch (Throwable t) {
+            diag("perm check failed: " + t);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int req, String[] perms, int[] res) {
+        super.onRequestPermissionsResult(req, perms, res);
+        if (req == 1001) {
+            boolean ok = res.length > 0
+                    && res[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
+            diag("local-network permission result=" + (res.length > 0 ? res[0] : -999));
+            if (ok) refresh();   // just granted -> connect right away
+        }
+    }
+
     /** Get a live session, reconnecting only when needed (one handshake). */
     private AdbClient.Session session() throws IOException {
         if (session == null || session.isDead() || !ip.equals(sessionIp)) {
@@ -148,6 +229,9 @@ public class MainActivity extends Activity {
         click(R.id.t30, new Runnable() { @Override public void run() { startTimer(30); } });
         click(R.id.t60, new Runnable() { @Override public void run() { startTimer(60); } });
 
+        ensureLocalNetworkPermission();
+        diagNetwork();
+        diag("target ip=" + ip);
         refresh();
     }
 
@@ -287,6 +371,22 @@ public class MainActivity extends Activity {
 
     private void refresh() {
         if (busy) { pendingRefresh = true; return; }
+        // Android 17 blocks LAN sockets until ACCESS_LOCAL_NETWORK is granted.
+        // Without this the connect just hangs for 20s and looks like a dead speaker.
+        if (!hasLocalNet()) {
+            diag("refresh blocked: no local-network permission");
+            ui.post(new Runnable() {
+                @Override public void run() {
+                    statusText.setText("需要授权");
+                    statusText.setTextColor(0xFFB27300);
+                    if (dot != null) dot.setBackgroundColor(0xFFFF9500);
+                    infoText.setTextColor(0xFF8E8E93);
+                    infoText.setText("访问音箱需要「附近的设备」权限，请在弹窗中允许；若已拒绝，可到 设置→应用→FX遗产→权限 里开启");
+                }
+            });
+            ensureLocalNetworkPermission();
+            return;
+        }
         busy = true;
         final String host = ip;
         showConnecting();
@@ -303,6 +403,8 @@ public class MainActivity extends Activity {
                         s = session();
                         dump = s.shell("dumpsys audio");
                     } catch (Exception e) {
+                        diag("connect FAIL " + host + ":" + PORT + " -> "
+                                + e.getClass().getSimpleName() + ": " + e.getMessage());
                         setStatus(false, "连不上 " + host + "，确认音箱通电并连着同一 WiFi（" + e.getMessage() + "）");
                         // Configured address failed and we never reached this
                         // speaker before: sweep the LAN once and retry.

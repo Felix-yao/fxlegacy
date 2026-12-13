@@ -24,6 +24,19 @@ public class DeviceListActivity extends Activity {
         r1Sub = findViewById(R.id.r1Sub);
         tc1Sub = findViewById(R.id.tc1Sub);
 
+        // Android 17 (API 37) blocks LAN access until this runtime permission is
+        // granted - without it the TC1 broadcast probe below returns nothing and
+        // every device looks offline. Ask up front, on the first screen.
+        if (android.os.Build.VERSION.SDK_INT >= 37) {
+            try {
+                if (checkSelfPermission("android.permission.ACCESS_LOCAL_NETWORK")
+                        != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                    requestPermissions(
+                            new String[]{"android.permission.ACCESS_LOCAL_NETWORK"}, 1001);
+                }
+            } catch (Throwable ignored) { }
+        }
+
         findViewById(R.id.cardR1).setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 startActivity(new Intent(DeviceListActivity.this, MainActivity.class));
